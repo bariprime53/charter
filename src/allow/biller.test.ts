@@ -1232,6 +1232,40 @@ test('billablePrice takes up to 0.02 USDC an hour and no more', () => {
   assert.equal(billablePrice('0'), undefined);
 });
 
+// The door lists offers up to 50000 micro an hour plus its fee, so a
+// person can approve a tick above the biller's MAX_TICK_MICRO signing
+// cap. That approval must still activate, and a later price drop
+// inside the cap must be paid, not refused as a rise.
+test('activates an approved allowance whose approved price passes the signing cap', async () => {
+  const r = rig();
+  const { id } = r.door.home({ state: 'approved', tickMicro: '25000' });
+  await r.run();
+  assert.equal(r.door.stateOf(id), 'active');
+  assert.deepEqual(r.chain.calls, ['status', 'canPull:25000']);
+  assert.deepEqual(r.problems, []);
+});
+
+test('pays the due tick when the price fell inside the cap from an approved price above it', async () => {
+  const r = rig();
+  const { id } = r.door.home({ tickMicro: '25000' });
+  r.state.entries[id] = { allowanceId: id, creditMicro: '14000' };
+  await r.run();
+  assert.equal(r.door.tickPays().length, 1);
+  assert.equal(r.credit(id), '7000');
+  assert.equal(r.door.a(id).reason, undefined);
+  assert.deepEqual(r.problems, []);
+});
+
+test('re-opens a closed home when the offer price fell inside the cap from an approved price above it', async () => {
+  const r = rig();
+  const { id } = r.door.home({ tickMicro: '25000' }, { state: 'closed' });
+  r.state.entries[id] = { allowanceId: id, creditMicro: '14000' };
+  await r.run();
+  assert.equal(r.door.pays.filter((p) => p.path === '/v1/rent').length, 1);
+  assert.equal(r.door.a(id).reason, undefined);
+  assert.deepEqual(r.problems, []);
+});
+
 test('a closed home is not re-opened when its offer now asks more than was approved', async () => {
   const r = rig();
   const { id } = r.door.home({}, { state: 'closed' });
