@@ -123,7 +123,7 @@ class FakeDoor implements DoorClient {
       const paidThrough = this.clock.t + HOUR;
       this.leases.set(leaseId, { state: 'running', paidIntervals: 1, paidThrough });
       for (const h of this.homes.values()) if (h.offerId === json.offerId) h.leaseId = leaseId;
-      return { status: 200, body: { leaseId, state: 'running', paidIntervals: 1, paidThrough }, paid: 7000n };
+      return { status: 200, body: { leaseId, state: 'running', paidIntervals: 1, paidThrough }, paid: BigInt(this.offer.tickPrice) };
     }
     const m = /^\/v1\/leases\/([0-9a-f]{32})\/ticks$/.exec(path);
     const l = m ? this.leases.get(m[1]!) : undefined;
@@ -133,7 +133,7 @@ class FakeDoor implements DoorClient {
     if (json.index !== l.paidIntervals) return { status: 409, body: { error: 'out_of_order', expected: l.paidIntervals } };
     l.paidIntervals++;
     l.paidThrough += HOUR;
-    return { status: 200, body: { paidIntervals: l.paidIntervals, paidThrough: l.paidThrough }, paid: 7000n };
+    return { status: 200, body: { paidIntervals: l.paidIntervals, paidThrough: l.paidThrough }, paid: BigInt(this.offer.tickPrice) };
   }
 
   async fund(method: 'GET' | 'POST' | 'PUT', path: string, json?: any): Promise<Answer> {
@@ -1262,6 +1262,17 @@ test('re-opens a closed home when the offer price fell inside the cap from an ap
   r.state.entries[id] = { allowanceId: id, creditMicro: '14000' };
   await r.run();
   assert.equal(r.door.pays.filter((p) => p.path === '/v1/rent').length, 1);
+  assert.equal(r.door.a(id).reason, undefined);
+  assert.deepEqual(r.problems, []);
+});
+
+test('pays the due tick at an approved price above the signing cap', async () => {
+  const r = rig();
+r.door.offer.tickPrice = '25000';
+  const { id } = r.door.home({ state: 'active', tickMicro: '25000' });
+  r.state.entries[id] = { allowanceId: id, creditMicro: '25000' };
+  await r.run();
+  assert.equal(r.credit(id), '0');
   assert.equal(r.door.a(id).reason, undefined);
   assert.deepEqual(r.problems, []);
 });

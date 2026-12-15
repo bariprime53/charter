@@ -50,10 +50,12 @@ const errText = (e: unknown): string => String((e as Error)?.message ?? e).slice
 const errOf = (a: Answer): string => (isObj(a.body) && typeof a.body.error === 'string' ? a.body.error.slice(0, 64) : 'no error field');
 const short = (id: string): string => id.slice(0, 8);
 
-/** A tick price the biller will pay: a decimal string, more than 0, at most MAX_TICK_MICRO. */
-export function billablePrice(x: unknown): bigint | undefined {
+/** A tick price the biller will pay: a decimal string, more than 0, at most MAX_TICK_MICRO or the approved price. */
+export function billablePrice(x: unknown, approved?: bigint): bigint | undefined {
   const p = approvedPrice(x);
-  return p !== undefined && p <= MAX_TICK_MICRO ? p : undefined;
+  // The signing cap still bounds a price nobody approved; a price at or
+  // below what the person approved is paid, so activation and payment agree.
+  return p !== undefined && (p <= MAX_TICK_MICRO || (approved !== undefined && p <= approved)) ? p : undefined;
 }
 
 /**
@@ -558,10 +560,10 @@ class One {
       if (this.t - this.e.lapsedSince > LAPSE_END_MS) return this.finish({ state: 'ended', endReason: 'home_gone' }, st);
       return this.reopen(h, leaseId, interval, st);
     }
-    const tick = isObj(body.offer) ? billablePrice(body.offer.tickPrice) : undefined;
-    // Never more an hour than the price the person saw when they approved.
     const approved = approvedPrice(this.a.tickMicro);
-    if (tick !== undefined && (approved === undefined || tick > approved)) {
+    const tick = isObj(body.offer) ? billablePrice(body.offer.tickPrice, approved) : undefined;
+    // Never more an hour than the price the person saw when they approved.
+        if (tick !== undefined && (approved === undefined || tick > approved)) {
       await this.post({ reason: PRICE_ROSE });
       return this.backOff('price', `lease ${short(leaseId)} asks ${tick} micro-USDC an hour, above the ${String(this.a.tickMicro)} the person approved; nothing paid or re-opened`);
     }
@@ -702,8 +704,8 @@ class One {
     }
     const row = listed.status === 200 && Array.isArray(listed.body) ? listed.body.find((o: unknown) => isObj(o) && o.offerId === offerId) : undefined;
     if (!isObj(row)) return this.backOff('open', `offer ${offerId} is not listed now (GET /v1/offers answered ${listed.status}); not re-opened`);
-    const now = billablePrice(row.tickPrice);
     const approved = approvedPrice(this.a.tickMicro);
+    const now = billablePrice(row.tickPrice, approved);
     if (now === undefined || approved === undefined || now > approved) {
       await this.post({ reason: PRICE_ROSE });
       return this.backOff('price', `offer ${offerId} asks ${String(row.tickPrice)} micro-USDC an hour, above the ${String(this.a.tickMicro)} the person approved; not re-opened`);
