@@ -94,7 +94,7 @@ const HOME_ENV = {
 test('a host with homes needs the anon paths and advertises its terms', () => {
   const c = loadConfig(HOME_ENV);
   assert.equal(c.maxHomes, 1);
-  assert.deepEqual(c.offer.home, { diskGiB: 2, retentionDays: 7, slots: 1 });
+  assert.deepEqual(c.offer.home, { diskGiB: 2, retentionDays: 7, shortRetentionDays: 1, slots: 1 });
   assert.deepEqual(c.home, {
     dir: '/var/charter/homes',
     network: 'charter-home',
@@ -229,12 +229,14 @@ test('CHARTER_HOME_WEB_DOMAIN gives homes a web name: the offer says home.http a
   assert.equal(c.home?.webDomain, 'homes.example.net');
   assert.equal(c.home?.webListenPort, 7402);
   assert.equal(c.offer.home?.http, true);
+  assert.equal(c.offer.home?.staticWeb, true, 'this host can serve a home\'s files itself');
 });
 
 test('without CHARTER_HOME_WEB_DOMAIN homes have no web name and the offer does not say http', () => {
   const c = loadConfig({ ...HOME_ENV, CHARTER_HOME_PUBLIC_HOST: '37.27.86.235', CHARTER_ANON_HS_DIR: '', CHARTER_ANON_PIDFILE: '' });
   assert.equal(c.home?.webDomain, undefined);
   assert.equal(c.offer.home && 'http' in c.offer.home, false);
+  assert.equal(c.offer.home && 'staticWeb' in c.offer.home, false);
 });
 
 test('CHARTER_HOME_WEB_DOMAIN must be a plain DNS name, and needs a public host', () => {

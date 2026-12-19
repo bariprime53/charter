@@ -83,6 +83,10 @@ export function offerFromJson(text: string): Offer | null {
     if (typeof h !== 'object' || h === null || Array.isArray(h)) return null;
     if (!isPositiveInt(h.diskGiB) || !isPositiveInt(h.retentionDays) || !isPositiveInt(h.slots)) return null;
     home = { diskGiB: h.diskGiB, retentionDays: h.retentionDays, slots: h.slots };
+    if (h.shortRetentionDays !== undefined) {
+      if (!isPositiveInt(h.shortRetentionDays) || h.shortRetentionDays > h.retentionDays) return null;
+      home.shortRetentionDays = h.shortRetentionDays;
+    }
     if (h.root !== undefined) {
       if (h.root !== true) return null;
       home.root = true;
@@ -90,6 +94,10 @@ export function offerFromJson(text: string): Offer | null {
     if (h.http !== undefined) {
       if (h.http !== true) return null;
       home.http = true;
+    }
+    if (h.staticWeb !== undefined) {
+      if (h.staticWeb !== true) return null;
+      home.staticWeb = true;
     }
     if (h.free !== undefined) {
       if (typeof h.free !== 'number' || !Number.isInteger(h.free) || h.free < 0 || h.free > h.slots) return null;

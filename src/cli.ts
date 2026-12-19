@@ -8,6 +8,8 @@ import { parseReferral } from './door/referrals.js';
 import { doorClient, type DoorClient } from './fund/door-client.js';
 import { MAX_SCRIPT_BYTES, fetchJob, homeJob, HOME_IMAGES, isHomeImage, isScript, normalizeSshKeys, pythonJob } from './jobs.js';
 import type { HomeAccess, JobSpec, Lease, Micro } from './types.js';
+import { tickLeadMs } from './lease.js';
+import { publishIo, publishSite, SITE_DIR, type Published, type PublishTarget } from './publish.js';
 import { DoorOfferMovedError, doorHostApi, leaseOfferOf, type DoorOffer } from './tenant/door-host-api.js';
 import { FromMismatchError, continueLease, runLease, type LeaseEvent, type RunLeaseOpts, type RunLeaseResult } from './tenant/run-lease.js';
 
@@ -21,6 +23,7 @@ const USAGE = `usage:
   charter rent [--offer <hostId>:<id>] (--urls <a,b> | --python <file.py> | --home <keys file> [--image <home image>]) --max-intervals <n> [--referral <address>] [--door <url>] [--json]
   charter renew --lease <id> [--from <index>] --max-intervals <n> [--door <url>] [--json]
   charter status <leaseId> [--door <url>] [--json]
+  charter publish <folder> --lease <id> [--identity <ssh private key file>] [--door <url>] [--json]
   charter referral <address> [--door <url>] [--json]
   charter grant pitch --name <n> --keys <keys.pub> --pitch-file <file> [--image <home image>] [--link <https url>] [--door <url>] [--json]
   charter grant status <grantId> --token <grantToken> [--door <url>] [--json]
@@ -30,7 +33,11 @@ rent and renew pay the door over x402 (exact USDC on Base) from the hex key in t
   CHARTER_MAX_TICK micro-USDC a tick (default ${DEFAULT_MAX_TICK} = 0.02 USDC); address prints that key's address
 rent without --offer takes the first offer in the door's ranking that runs the job; a home always opens on the host that holds it
 --home takes one SSH public key per line, --image picks the home image (charter-home by default, or charter-hermes)
-renew pays an open lease from the host's paid count on (--from, when given, must equal that count, or nothing is paid)
+renew pays an open lease from the host's paid count on (--from, when given, must equal that count, or nothing is paid);
+  while the door says an allowance or a grant pays the lease, renew pays nothing and waits, and pays once it no longer does
+publish puts a folder of static files on a home's web address over ssh and prints the address; it replaces what was
+  published before (~/charter-public in the home), leaves out hidden files, and refuses symlinks; 20 MiB and 1000 files
+  at most. It is free and needs no key file, only an ssh key the home was opened with
 grant pitch pitches the grant fund for a home (30 days, paid by the fund) and grant status reads your own grant back;
   both are free and need no key file. pitch prints a grant token: keep it, it is the only way to read your lease id later`;
 
@@ -44,6 +51,8 @@ export interface CliDeps {
   sleep: (ms: number) => Promise<void>;
   /** Builds the door client (no key: it only reads). A seam for tests. */
   client: (o: { doorUrl: string; key?: `0x${string}`; maxTickMicro: Micro }) => Promise<DoorClient>;
+  /** Sends a folder to a home (publish.ts). A seam for tests. */
+  publish: (dir: string, to: PublishTarget, identity?: string) => Promise<Published>;
 }
 
 const defaultDeps: CliDeps = {
@@ -52,6 +61,7 @@ const defaultDeps: CliDeps = {
   now: () => Date.now(),
   sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
   client: (o) => doorClient(o),
+  publish: (dir, to, identity) => publishSite(publishIo, dir, to, identity),
 };
 
 class UsageError extends Error {}
@@ -383,6 +393,19 @@ async function rentCommand(rest: string[], env: Env, d: CliDeps): Promise<number
   return printResult(d, r, values.json);
 }
 
+/** At least this long between reads of a lease someone else pays: the biller ticks within a minute of due. */
+const IDLE_MIN_MS = 60_000;
+
+/**
+ * How long renew waits before reading a lease someone else pays: until the next tick comes due (the same
+ * lead it pays with), at least IDLE_MIN_MS and at most one interval.
+ */
+export function idleWaitMs(paidThrough: number | undefined, intervalSeconds: number, now: number): number {
+  const intervalMs = intervalSeconds * 1000;
+  const until = paidThrough === undefined ? intervalMs : paidThrough - tickLeadMs(intervalSeconds) - now;
+  return Math.min(Math.max(until, IDLE_MIN_MS), Math.max(intervalMs, IDLE_MIN_MS));
+}
+
 async function renewCommand(rest: string[], env: Env, d: CliDeps): Promise<number> {
   const { values } = parseArgs({
     args: rest,
@@ -403,9 +426,26 @@ async function renewCommand(rest: string[], env: Env, d: CliDeps): Promise<numbe
   const c = await d.client({ doorUrl: doorUrl(values.door, env), key, maxTickMicro: cap });
 
   // The lease's offer, as the door snapshotted it at open, sets the price and the interval.
-  const offer = ((await read(c, leasePath(leaseId))) as { offer?: DoorOffer }).offer;
+  type LeaseRead = { lease?: Lease; offer?: DoorOffer; paidBy?: unknown };
+  let body = (await read(c, leasePath(leaseId))) as LeaseRead;
+  const offer = body.offer;
   if (!offer) throw new Error(`the door names no offer for lease ${leaseId}`);
   checkPrice(offer, cap);
+  // While an allowance or a grant pays this lease, renew pays nothing: a second payer would only race the
+  // biller for the door's per-lease lock. It reads the lease again when the next tick comes due, and pays
+  // from then on if nobody else does (an allowance that ended, say).
+  const payer = (b: LeaseRead) => (b.paidBy === 'allowance' ? 'an allowance' : b.paidBy === 'grant' ? 'a grant' : undefined);
+  let idle = payer(body);
+  if (idle !== undefined) {
+    d.err(`lease ${leaseId} is paid by ${idle}: renew pays nothing while it is, and reads the lease again when each tick comes due`);
+    while ((idle = payer(body)) !== undefined) {
+      const l = body.lease;
+      if (l?.state === 'closed' || l?.state === 'done') break;
+      await d.sleep(idleWaitMs(l?.paidThrough, offer.intervalSeconds, d.now()));
+      body = (await read(c, leasePath(leaseId))) as LeaseRead;
+    }
+    if (body.lease?.state !== 'closed' && body.lease?.state !== 'done') d.err(`lease ${leaseId} is no longer paid by an allowance or a grant: renew pays it from here`);
+  }
   // A home never reaches done, so this runs until --max-intervals or the lease closes.
   let r: RunLeaseResult;
   try {
@@ -440,7 +480,7 @@ function extraAccess(a: HomeAccess): Pick<HomeAccess, 'onion' | 'http'> {
     const name = url.slice('https://'.length);
     if (HOSTNAME.test(name) && name.includes('.') && !name.toLowerCase().endsWith('.anyone')) {
       const port = a.http?.port;
-      out.http = { url, port: typeof port === 'number' && Number.isInteger(port) && port >= 1 && port <= 65535 ? port : 8080 };
+      out.http = { url, port: typeof port === 'number' && Number.isInteger(port) && port >= 1 && port <= 65535 ? port : 8080, ...(a.http?.static === true ? { static: true as const } : {}) };
     }
   }
   return out;
@@ -451,7 +491,7 @@ function moreAccessLines(a: HomeAccess): string[] {
   const { onion, http } = extraAccess(a);
   const lines: string[] = [];
   if (onion) lines.push(sshLine({ ssh: onion })!);
-  if (http) lines.push(`${http.url} (port ${http.port} in the home)`);
+  if (http) lines.push(http.static ? `${http.url} (serves the files in ~/${SITE_DIR})` : `${http.url} (port ${http.port} in the home)`);
   return lines;
 }
 
@@ -490,6 +530,40 @@ async function statusCommand(rest: string[], env: Env, d: CliDeps): Promise<numb
     if (line) d.out(line);
     for (const extra of moreAccessLines(lease.access)) d.out(extra);
   }
+  return 0;
+}
+
+/**
+ * `charter publish <folder> --lease <id>`: puts a folder of static files on the home's web address (publish.ts).
+ * Needs no key file: it pays nothing. Where to send them is what the door says of the lease, by the same rules the
+ * status command prints it, so a host-sent shape those refuse is never handed to ssh. stdout is the address alone.
+ */
+async function publishCommand(rest: string[], env: Env, d: CliDeps): Promise<number> {
+  const { values, positionals } = parseArgs({
+    args: rest,
+    options: { lease: { type: 'string' }, identity: { type: 'string' }, door: { type: 'string' }, json: { type: 'boolean' } },
+    allowPositionals: true,
+    strict: true,
+  });
+  if (positionals.length !== 1) throw new UsageError('publish takes one <folder>');
+  const leaseId = required(values.lease, '--lease');
+  const c = await d.client({ doorUrl: doorUrl(values.door, env), maxTickMicro: maxTick(env) });
+  const { lease } = (await read(c, leasePath(leaseId))) as { lease: Lease };
+  if (lease.state !== 'running') throw new Error(`lease ${leaseId} is ${lease.state}, not running; nothing was sent`);
+  const access = validAccess(lease.access);
+  if (!access || ONION.test(access.ssh.host)) throw new Error(`lease ${leaseId} shows no ssh address to publish through; nothing was sent`);
+  if (!access.http) throw new Error(`lease ${leaseId} has no web address; nothing was sent`);
+  const r = await d.publish(positionals[0]!, { ssh: { host: access.ssh.host, port: access.ssh.port }, url: access.http.url }, values.identity);
+  if (r.skipped.length > 0) d.err(`left out hidden files: ${r.skipped.join(', ')}`);
+  if (!r.index) d.err('there is no index.html at the top of the folder, so the address itself answers 404');
+  if (!r.live) {
+    d.err(
+      access.http.static
+        ? 'the files are in the home, but the address was not seen serving them yet; try it again in a minute'
+        : `the files are in the home, but the address does not serve them: a server on port ${access.http.port} in the home answers before they do. Stop it to show them`,
+    );
+  }
+  d.out(values.json ? JSON.stringify(r) : r.url);
   return 0;
 }
 
@@ -732,6 +806,7 @@ export async function runCli(argv: string[], env: Env, deps: Partial<CliDeps> = 
     if (cmd === 'rent') return await rentCommand(rest, env, d);
     if (cmd === 'renew') return await renewCommand(rest, env, d);
     if (cmd === 'status') return await statusCommand(rest, env, d);
+    if (cmd === 'publish') return await publishCommand(rest, env, d);
     if (cmd === 'referral') return await referralCommand(rest, env, d);
     if (cmd === 'grant') return await grantCommand(rest, env, d);
     if (cmd === 'address') return addressCommand(rest, env, d);
